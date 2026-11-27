@@ -8,6 +8,7 @@ import json
 import time
 import base64
 import threading
+from urllib.parse import urlparse, parse_qs
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import numpy as np
 from ultralytics import YOLO
@@ -33,7 +34,12 @@ def get_open_port(start=8080):
 PORT = get_open_port(8080)
 
 # 3. Load YOLOv8-Pose Model
-MODEL_PATH = os.path.expanduser('~/Downloads/yolov8n-pose.pt')
+candidate_models = [
+    os.path.expanduser('~/Downloads/yolov8n-pose.pt'),
+    os.path.expanduser('~/yolov8n-pose.pt'),
+    'yolov8n-pose.pt'
+]
+MODEL_PATH = next((p for p in candidate_models if os.path.exists(p)), 'yolov8n-pose.pt')
 print(f"[INFO] Loading YOLOv8-Pose model from: {MODEL_PATH}")
 model = YOLO(MODEL_PATH)
 
@@ -57,7 +63,7 @@ telemetry_data = {
     "is_fall": False,
     "gesture": "NORMAL",
     "keypoints_detected": 0,
-    "source": "Sample Video Stream"
+    "source": "Real Fall Video Stream"
 }
 
 # 6. Assistive Robot Brain with Biomechanical Fall Detection
@@ -137,12 +143,12 @@ class AssistiveBrain:
 
 brain = AssistiveBrain(640, 480)
 
-# Process a frame (shared by both webcam and video loop)
+# Process a single frame
 def process_single_frame(frame):
     w, h = 640, 480
     frame = cv2.resize(frame, (w, h))
     t0 = time.time()
-    results = model(frame, conf=0.35, verbose=False)[0]
+    results = model(frame, conf=0.20, verbose=False)[0]
     lat = (time.time() - t0) * 1000.0
     hud = frame.copy()
 
@@ -209,60 +215,90 @@ def process_single_frame(frame):
 
     return hud, telemetry
 
-# 7. Background Loop for Video
-video_path = os.path.expanduser("~/Downloads/human_motion_sample (1).mp4")
-cap_stream = cv2.VideoCapture(video_path)
-START_FRAME = 30
-cap_stream.set(cv2.CAP_PROP_POS_FRAMES, START_FRAME)
+# 7. Video Sources Management
+VIDEO_FALL = os.path.expanduser("~/Downloads/real_human_fall.mp4")
+VIDEO_WALK = os.path.expanduser("~/Downloads/human_motion_sample (1).mp4")
+if not os.path.exists(VIDEO_WALK):
+    VIDEO_WALK = os.path.expanduser("~/Downloads/human_motion_sample.mp4")
+
+current_video_mode = "fall"
+current_video_path = VIDEO_FALL if os.path.exists(VIDEO_FALL) else VIDEO_WALK
+cap_stream = cv2.VideoCapture(current_video_path)
+video_lock = threading.Lock()
+
+def switch_video_stream(mode):
+    global current_video_mode, current_video_path, cap_stream
+    with video_lock:
+        if mode == "fall" and os.path.exists(VIDEO_FALL):
+            current_video_mode = "fall"
+            current_video_path = VIDEO_FALL
+        elif mode == "walk" and os.path.exists(VIDEO_WALK):
+            current_video_mode = "walk"
+            current_video_path = VIDEO_WALK
+        if cap_stream:
+            cap_stream.release()
+        cap_stream = cv2.VideoCapture(current_video_path)
+        cap_stream.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    print(f"[INFO] Switched active video stream to: {current_video_mode} ({current_video_path})")
 
 def video_loop():
     global latest_frame, telemetry_data
     while True:
-        ret, frame = cap_stream.read()
-        if not ret or cap_stream.get(cv2.CAP_PROP_POS_FRAMES) > 220:
-            cap_stream.set(cv2.CAP_PROP_POS_FRAMES, START_FRAME)
-            time.sleep(0.03)
-            continue
+        with video_lock:
+            if not cap_stream or not cap_stream.isOpened():
+                time.sleep(0.1)
+                continue
+            ret, frame = cap_stream.read()
+            if not ret or cap_stream.get(cv2.CAP_PROP_POS_FRAMES) >= cap_stream.get(cv2.CAP_PROP_FRAME_COUNT) - 2:
+                cap_stream.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                time.sleep(0.05)
+                continue
 
         hud, telem = process_single_frame(frame)
-        telem["source"] = "Sample Video Loop"
+        telem["source"] = "Fall Video Stream" if current_video_mode == "fall" else "Walking Video Stream"
 
-        _, jpeg = cv2.imencode('.jpg', hud)
+        _, jpeg = cv2.imencode('.jpg', hud, [cv2.IMWRITE_JPEG_QUALITY, 80])
         with lock:
             latest_frame = jpeg.tobytes()
             telemetry_data = telem
 
         time.sleep(0.04)
 
-# 8. HTML Dashboard with Live Webcam Toggle
+# 8. HTML Dashboard (Cross-Browser Safari/Chrome/Brave Compatible)
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>UCS671: Edge-AI Companion Robot Live Dashboard</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UCS671: Real-Time Companion Robot Perception Dashboard</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <style>
-        @keyframes pulse-red { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
-        .alarm { animation: pulse-red 0.6s infinite; }
+        @keyframes pulse-red { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.99); } }
+        .alarm { animation: pulse-red 0.5s infinite; }
     </style>
 </head>
-<body class="bg-slate-950 text-slate-100 font-sans p-4 antialiased">
-    <header class="flex justify-between items-center pb-4 mb-4 border-b border-slate-800">
+<body class="bg-slate-950 text-slate-100 font-sans p-4 antialiased selection:bg-rose-500 selection:text-white">
+    <header class="flex flex-wrap justify-between items-center pb-4 mb-4 border-b border-slate-800 gap-3">
         <div>
             <h1 class="text-xl font-bold tracking-tight text-white flex items-center gap-2">
                 <span class="w-3 h-3 rounded-full bg-emerald-500 animate-pulse"></span>
                 UCS671: Real-Time Companion Robot Perception Dashboard
             </h1>
-            <p class="text-xs text-slate-400">YOLOv8-Pose 17-Keypoint Engine &bull; Edge Robotics Teleoperation</p>
+            <p class="text-xs text-slate-400">YOLOv8-Pose 17-Keypoint Engine &bull; Edge Robotics Teleoperation &bull; Fall Prevention</p>
         </div>
-        <div class="flex items-center gap-3 text-xs font-mono">
-            <!-- Mode Switcher -->
-            <button id="btn-toggle-cam" onclick="toggleWebcamMode()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition-all flex items-center gap-1.5 shadow-lg shadow-emerald-900/40">
-                <span>📹 Switch to My Laptop Webcam</span>
+        <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <!-- Video Switchers -->
+            <button id="btn-mode-fall" onclick="switchVideo('fall')" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold transition-all shadow-md shadow-rose-950 border border-rose-400">
+                🚨 Person Falling Video
             </button>
-            <span id="badge-source" class="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-sky-400">Source: Video Stream</span>
-            <span class="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-amber-400">Target: Jetson Nano</span>
+            <button id="btn-mode-walk" onclick="switchVideo('walk')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold transition-all border border-slate-700">
+                🚶 Walking & Following Video
+            </button>
+            <button id="btn-toggle-cam" onclick="toggleWebcamMode()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition-all shadow-md shadow-emerald-950 border border-emerald-400">
+                📹 Switch to My Laptop Webcam
+            </button>
+            <span id="badge-source" class="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-sky-400">Source: Person Falling</span>
             <span class="px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-emerald-400">TensorRT: 1354 FPS</span>
         </div>
     </header>
@@ -270,21 +306,21 @@ DASHBOARD_HTML = """
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <!-- Live Video Viewport (2 cols) -->
         <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-2xl relative">
-            <div class="px-3 py-2 bg-slate-900/80 border-b border-slate-800 flex justify-between items-center text-xs">
+            <div class="px-3 py-2 bg-slate-900/90 border-b border-slate-800 flex justify-between items-center text-xs">
                 <span id="feed-title" class="font-medium text-slate-300">Live AI Vision Feed (/camera/rgb_raw)</span>
-                <span id="badge-status" class="px-2 py-0.5 rounded font-bold text-[11px] bg-emerald-950 text-emerald-400 border border-emerald-800">STATUS: INITIALIZING</span>
+                <span id="badge-status" class="px-2.5 py-0.5 rounded font-bold text-[11px] bg-emerald-950 text-emerald-400 border border-emerald-800">STATUS: INITIALIZING</span>
             </div>
-            <div class="relative bg-black flex items-center justify-center min-h-[420px]">
-                <!-- Stream View (Used for loop stream) -->
-                <img id="live-stream" src="/video_feed" class="w-full max-h-[460px] object-contain block">
+            <div class="relative bg-black flex items-center justify-center min-h-[440px]">
+                <!-- Stream Image (Supports Safari and all browsers cleanly) -->
+                <img id="live-stream" src="/latest_frame" class="w-full max-h-[460px] object-contain block select-none">
                 <!-- Canvas View (Used for live laptop webcam) -->
                 <canvas id="webcam-canvas" class="w-full max-h-[460px] object-contain hidden"></canvas>
                 <!-- Hidden video element capturing camera -->
                 <video id="hidden-video" class="hidden" autoplay playsinline></video>
 
                 <!-- Flashing Fall Alarm Banner -->
-                <div id="fall-banner" class="hidden absolute top-4 inset-x-6 py-2.5 bg-red-600 text-white font-mono font-bold text-center rounded-lg shadow-2xl alarm border-2 border-red-400 text-sm z-30">
-                    🚨 CRITICAL EMERGENCY: PATIENT FALL DETECTED (BRAKE APPLIED)
+                <div id="fall-banner" class="hidden absolute top-4 inset-x-6 py-3 bg-red-600 text-white font-mono font-bold text-center rounded-lg shadow-2xl alarm border-2 border-red-300 text-sm z-30 tracking-wider">
+                    🚨 CRITICAL EMERGENCY: PATIENT FALL DETECTED (EMERGENCY BRAKE ENGAGED)
                 </div>
             </div>
         </div>
@@ -292,7 +328,10 @@ DASHBOARD_HTML = """
         <!-- Telemetry Gauges (1 col) -->
         <div class="space-y-4">
             <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-                <h2 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3">Motor Commands (cmd_vel)</h2>
+                <h2 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-3 flex items-center justify-between">
+                    <span>Motor Commands (cmd_vel)</span>
+                    <span class="text-[10px] text-emerald-400 font-mono">CLOSED LOOP</span>
+                </h2>
                 <div class="grid grid-cols-2 gap-3 font-mono text-center mb-3">
                     <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800/80">
                         <div class="text-[10px] text-slate-500 mb-0.5">FORWARD VELOCITY</div>
@@ -337,10 +376,10 @@ DASHBOARD_HTML = """
 
             <!-- Testing Guide Card -->
             <div class="bg-slate-900/60 border border-slate-800/80 rounded-xl p-3.5 text-xs text-slate-400 space-y-1.5">
-                <div class="font-bold text-slate-300">💡 Try in Front of Your Camera:</div>
-                <div>• <b>Stand Up:</b> Tracks your skeleton, shows <span class="text-emerald-400">FOLLOWING</span>.</div>
-                <div>• <b>Raise Both Hands:</b> Triggers <span class="text-amber-400">GESTURE: STOP</span>.</div>
-                <div>• <b>Lie Down / Duck Flat:</b> Instantly triggers <span class="text-red-400 font-bold">FALL ALARM</span>!</div>
+                <div class="font-bold text-slate-300">💡 Testing Modes:</div>
+                <div>• <b>🚨 Person Falling Video:</b> Watch the person walk, lose balance, collapse flat on the floor, and trigger the emergency red brake.</div>
+                <div>• <b>🚶 Walking Video:</b> Demonstrates autonomous following and steering centering.</div>
+                <div>• <b>📹 Laptop Webcam:</b> Test yourself standing, walking, and simulating a fall in front of your camera.</div>
             </div>
         </div>
     </div>
@@ -358,7 +397,48 @@ DASHBOARD_HTML = """
         const webcamCanvas = document.getElementById('webcam-canvas');
         const webcamCtx = webcamCanvas.getContext('2d');
         const btnToggle = document.getElementById('btn-toggle-cam');
+        const btnFall = document.getElementById('btn-mode-fall');
+        const btnWalk = document.getElementById('btn-mode-walk');
         const feedTitle = document.getElementById('feed-title');
+        const badgeSource = document.getElementById('badge-source');
+
+        // Safari-safe polling image updater (Zero broken image icons)
+        let isPolling = false;
+        async function fetchLatestFrame() {
+            if (isWebcamActive || isPolling) return;
+            isPolling = true;
+            try {
+                const res = await fetch('/latest_frame?t=' + Date.now());
+                if (res.ok) {
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    liveStreamImg.onload = () => URL.revokeObjectURL(url);
+                    liveStreamImg.src = url;
+                }
+            } catch(e) {}
+            isPolling = false;
+        }
+        setInterval(fetchLatestFrame, 40); // ~25 FPS ultra-smooth in Safari
+
+        async function switchVideo(mode) {
+            if (isWebcamActive) {
+                toggleWebcamMode(); // Turn off webcam first
+            }
+            try {
+                await fetch('/switch_video?mode=' + mode);
+                if (mode === 'fall') {
+                    btnFall.className = 'px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold transition-all shadow-md shadow-rose-950 border border-rose-400';
+                    btnWalk.className = 'px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold transition-all border border-slate-700';
+                    badgeSource.textContent = 'Source: Person Falling';
+                    feedTitle.textContent = 'Live AI Vision Feed (Real Fall Dataset)';
+                } else {
+                    btnWalk.className = 'px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold transition-all shadow-md shadow-sky-950 border border-sky-400';
+                    btnFall.className = 'px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold transition-all border border-slate-700';
+                    badgeSource.textContent = 'Source: Walking & Following';
+                    feedTitle.textContent = 'Live AI Vision Feed (Autonomous Following Dataset)';
+                }
+            } catch(e) {}
+        }
 
         async function toggleWebcamMode() {
             if (!isWebcamActive) {
@@ -375,10 +455,10 @@ DASHBOARD_HTML = """
                     webcamCanvas.width = 640;
                     webcamCanvas.height = 480;
 
-                    btnToggle.textContent = '🎥 Switch to Video Stream';
-                    btnToggle.className = 'px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold transition-all';
-                    feedTitle.textContent = 'Live MacBook FaceTime Camera Feed (Active)';
-                    document.getElementById('badge-source').textContent = 'Source: MacBook Webcam';
+                    btnToggle.textContent = '🎥 Return to Fall Video';
+                    btnToggle.className = 'px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold transition-all';
+                    feedTitle.textContent = 'Live MacBook Camera Feed (Active)';
+                    badgeSource.textContent = 'Source: MacBook Webcam';
 
                     requestAnimationFrame(processWebcamFrame);
                 } catch(err) {
@@ -392,9 +472,9 @@ DASHBOARD_HTML = """
                 liveStreamImg.classList.remove('hidden');
                 webcamCanvas.classList.add('hidden');
                 btnToggle.textContent = '📹 Switch to My Laptop Webcam';
-                btnToggle.className = 'px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition-all';
+                btnToggle.className = 'px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition-all shadow-md shadow-emerald-950 border border-emerald-400';
                 feedTitle.textContent = 'Live AI Vision Feed (/camera/rgb_raw)';
-                document.getElementById('badge-source').textContent = 'Source: Video Stream';
+                badgeSource.textContent = 'Source: Person Falling';
             }
         }
 
@@ -416,7 +496,6 @@ DASHBOARD_HTML = """
                         const json = await res.json();
                         updateDashboard(json.telemetry);
 
-                        // Draw returned annotated frame on visible canvas
                         const img = new Image();
                         img.onload = () => {
                             webcamCtx.drawImage(img, 0, 0, 640, 480);
@@ -446,10 +525,10 @@ DASHBOARD_HTML = """
             const banner = document.getElementById('fall-banner');
             if (data.is_fall) {
                 banner.classList.remove('hidden');
-                document.getElementById('badge-status').className = 'px-2 py-0.5 rounded font-bold text-[11px] bg-red-950 text-red-400 border border-red-800';
+                document.getElementById('badge-status').className = 'px-2.5 py-0.5 rounded font-bold text-[11px] bg-red-950 text-red-400 border border-red-800';
             } else {
                 banner.classList.add('hidden');
-                document.getElementById('badge-status').className = 'px-2 py-0.5 rounded font-bold text-[11px] bg-emerald-950 text-emerald-400 border border-emerald-800';
+                document.getElementById('badge-status').className = 'px-2.5 py-0.5 rounded font-bold text-[11px] bg-emerald-950 text-emerald-400 border border-emerald-800';
             }
         }
 
@@ -463,7 +542,7 @@ DASHBOARD_HTML = """
                     updateDashboard(data);
                 }
             } catch(e) {}
-        }, 120);
+        }, 100);
     </script>
 </body>
 </html>
@@ -476,12 +555,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global latest_frame
-        if self.path == '/':
+        parsed = urlparse(self.path)
+        
+        if parsed.path == '/':
             self.send_response(200)
-            self.send_header('Content-type', 'text/html')
+            self.send_header('Content-type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
             self.end_headers()
             self.wfile.write(DASHBOARD_HTML.encode('utf-8'))
-        elif self.path == '/video_feed':
+
+        elif parsed.path == '/latest_frame':
+            self.send_response(200)
+            self.send_header('Content-type', 'image/jpeg')
+            self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            with lock:
+                frame_bytes = latest_frame
+            if frame_bytes:
+                self.send_header('Content-Length', str(len(frame_bytes)))
+                self.end_headers()
+                try:
+                    self.wfile.write(frame_bytes)
+                except Exception:
+                    pass
+            else:
+                self.end_headers()
+
+        elif parsed.path == '/switch_video':
+            params = parse_qs(parsed.query)
+            mode = params.get('mode', ['fall'])[0]
+            switch_video_stream(mode)
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True, "mode": mode}).encode('utf-8'))
+
+        elif parsed.path == '/video_feed':
             self.send_response(200)
             self.send_header('Content-type', 'multipart/x-mixed-replace; boundary=frame')
             self.end_headers()
@@ -492,13 +600,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         continue
                     frame_bytes = latest_frame
                 try:
-                    self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-                    time.sleep(0.035)
+                    header = (
+                        b'--frame\r\n'
+                        b'Content-Type: image/jpeg\r\n'
+                        b'Content-Length: ' + str(len(frame_bytes)).encode('utf-8') + b'\r\n\r\n'
+                    )
+                    self.wfile.write(header + frame_bytes + b'\r\n')
+                    time.sleep(0.04)
                 except Exception:
                     break
-        elif self.path == '/telemetry':
+
+        elif parsed.path == '/telemetry':
             self.send_response(200)
             self.send_header('Content-type', 'application/json')
+            self.send_header('Cache-Control', 'no-cache')
             self.end_headers()
             with lock:
                 payload = json.dumps(telemetry_data).encode('utf-8')
